@@ -107,5 +107,8 @@ class PacketHistory
     void removeRelayer(const uint8_t relayer, const uint32_t id, const NodeNum sender);
 
     // To check if the PacketHistory was initialized correctly by constructor
+    /** Drop the record of a packet we refused rather than handled, so that a later copy of it is processed instead of
+     * being answered as a duplicate: its sender may retry it once we know its key. */
+    void forget(NodeNum sender, PacketId id);
     bool initOk(void) { return recentPackets != nullptr && recentPacketsCapacity != 0; }
 };

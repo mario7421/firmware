@@ -475,6 +475,9 @@ void Router::nakUnknownPublicKey(const meshtastic_MeshPacket *p)
 {
     sendAckNak(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, getFrom(p), p->id, channels.getPrimaryIndex(),
                routingModule->getHopLimitForResponse(*p));
+    // We refused this packet rather than handle it, so it must not count as seen: a repeat of it (the sender's retry,
+    // once it has taught us its key) is to be processed, not answered as a duplicate that never reaches the phone.
+    forget(getFrom(p), p->id);
 }
 
 void Router::abortSendAndNak(meshtastic_Routing_Error err, meshtastic_MeshPacket *p)

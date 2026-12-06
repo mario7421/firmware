@@ -254,7 +254,7 @@ class Router : protected concurrency::OSThread, protected PacketHistory
 
     /** True for a routing answer that sniffReceived() consumed to keep our send alive instead of settling it, so that
      * RoutingModule keeps it from the phone. */
-    virtual bool tookRoutingAnswer(const meshtastic_MeshPacket *p)
+    virtual bool tookRoutingAnswer(meshtastic_MeshPacket *p) // may re-address the answer to the id the client used
     {
         (void)p;
         return false;

@@ -51,6 +51,7 @@
 #include "mesh/ReliableRouter.h"
 #include "mesh/Router.h"
 #include "mesh/SinglePortModule.h"
+#include "mesh/TransmitHistory.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/RoutingModule.h"
 #include "mqtt/MQTT.h"
@@ -207,6 +208,17 @@ class AuthPipelineRouter : public ReliableRouter
         return entry ? entry->initialNumRetransmissions + 1 : 0;
     }
     size_t pendingCount() const { return pending.size(); }
+    /// The id the send that first went out under originalId is pending under now (0 unless it was retried).
+    PacketId pendingRetryId(NodeNum from, PacketId originalId)
+    {
+        for (auto &entry : pending) {
+            if (entry.second.retryOriginalId == originalId && entry.first.node == from)
+                return entry.second.packet->id;
+        }
+        return 0;
+    }
+    /// The answer the production router gives a PKI packet from a key it does not hold.
+    void refuseUnknownKey(const meshtastic_MeshPacket *p) { nakUnknownPublicKey(p); }
     void clearPending()
     {
         for (auto &entry : pending)
@@ -430,6 +442,11 @@ static AirTime *c14SavedAirTime = nullptr;
 
 void tearDown(void)
 {
+    // A test that armed the recent-send window may end early: leave no transmit history behind for the next one.
+    if (transmitHistory) {
+        delete transmitHistory;
+        transmitHistory = nullptr;
+    }
     removeNodeInfoModule();
 
     delete mockNodeDB;
@@ -2259,6 +2276,116 @@ void test_C22_skipped_neighborinfo_still_marks_sender_heard(void)
                              "a decoded packet heard over our radio marks its sender heard, modules or not");
 }
 
+// C29: when the retry itself goes unanswered the send ends as every unanswered send does, with MAX_RETRANSMIT.
+// That answer is the router's own, not the addressee's: it must carry the id the client used, not the retry's.
+void test_C29_unanswered_retry_fails_the_send_for_the_clients_id(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC2900029;
+    dm.want_ack = true;
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC2900030, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    const PacketId retryId = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryId, "the refusal must arm the retry");
+    for (int guard = 0; guard < 16 && pipelineRouter->pendingCount(); guard++) {
+        pipelineRadio->reset();
+        const uint32_t next = pipelineRouter->pendingNextTx(LOCAL_NODE, retryId);
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, next, "a pending send has a next attempt");
+        Time::setTestMillis(next);
+        pipelineRouter->runOnce();
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRouter->pendingCount(), "the send ends once its attempts are used up");
+    // The router's own answer: to us, for the id the client used, not the retry's. (The routing module in this
+    // harness only records the answers it is asked for.)
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_MAX_RETRANSMIT, pipelineRouting->lastAckNak.error);
+    TEST_ASSERT_EQUAL_HEX32(LOCAL_NODE, pipelineRouting->lastAckNak.to);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(dm.id, pipelineRouting->lastAckNak.idFrom, "the phone waits for the id it used");
+}
+
+// C30: on the air the receive filter files a packet in PacketHistory before the router refuses it. A packet we
+// refused - did not handle - must not stay filed: the sender's retry of it would be answered as a duplicate, as
+// delivered, without being delivered.
+void test_C30_refused_packet_does_not_count_as_seen(void)
+{
+    uint8_t localPub[32], localPriv[32], remotePub[32], remotePriv[32];
+    crypto->generateKeyPair(localPub, localPriv);
+    crypto->generateKeyPair(remotePub, remotePriv);
+    mockNodeDB->addNode(LOCAL_NODE);
+    mockNodeDB->setPublicKey(LOCAL_NODE, localPub);
+    Time::setTestMillis(1000000);
+    meshtastic_Data text = meshtastic_Data_init_zero;
+    text.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    text.payload.size = SMALL_PAYLOAD;
+    memset(text.payload.bytes, 0x5A, text.payload.size);
+    uint8_t plaintext[MAX_LORA_PAYLOAD_LEN + 1] = {};
+    const size_t plaintextSize = pb_encode_to_bytes(plaintext, sizeof(plaintext), &meshtastic_Data_msg, &text);
+    TEST_ASSERT_GREATER_THAN(0, plaintextSize);
+    meshtastic_NodeInfoLite_public_key_t localKey = {32, {0}};
+    memcpy(localKey.bytes, localPub, sizeof(localPub));
+    meshtastic_MeshPacket dm = meshtastic_MeshPacket_init_zero;
+    dm.from = REMOTE_NODE;
+    dm.to = LOCAL_NODE;
+    dm.id = 0xC3000030;
+    dm.channel = 0; // PKI packets carry no channel hash
+    dm.want_ack = true;
+    dm.hop_start = 3;
+    dm.hop_limit = 3;
+    dm.which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    crypto->setDHPrivateKey(remotePriv);
+    TEST_ASSERT_TRUE(crypto->encryptCurve25519(dm.to, dm.from, localKey, dm.id, plaintextSize, plaintext, dm.encrypted.bytes));
+    dm.encrypted.size = plaintextSize + MESHTASTIC_PKC_OVERHEAD;
+    crypto->setDHPrivateKey(localPriv);
+    // What the receive filter does with every packet that reaches it, refused or not.
+    pipelineRouter->remember(&dm);
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRouter->historyContains(&dm), "PacketHistory must keep a packet it was given");
+    pipelineRouter->refuseUnknownKey(&dm); // the answer a PKI DM from a key we do not hold gets
+    TEST_ASSERT_FALSE_MESSAGE(pipelineRouter->historyContains(&dm), "a refused packet must not count as seen");
+    // The sender's retry of it, once its key is known, is a packet like any other: delivered, and acknowledged.
+    mockNodeDB->addNode(REMOTE_NODE);
+    mockNodeDB->setPublicKey(REMOTE_NODE, remotePub);
+    runPipelineIngress(dm);
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, pipelineRouting->lastAckNak.error);
+    meshtastic_MeshPacket *delivered = nullptr;
+    while (meshtastic_MeshPacket *queued = pipelineService->getForPhone()) {
+        if (!delivered && queued->id == dm.id && queued->which_payload_variant == meshtastic_MeshPacket_decoded_tag)
+            delivered = queued;
+        else
+            packetPool.release(queued);
+    }
+    TEST_ASSERT_NOT_NULL_MESSAGE(delivered, "the retried DM must reach the phone");
+    TEST_ASSERT_EQUAL_UINT8(meshtastic_PortNum_TEXT_MESSAGE_APP, delivered->decoded.portnum);
+    packetPool.release(delivered);
+}
+
+// C31: our NodeInfo broadcast a moment ago must not hold back the one a refusal asks for. That peer just said it
+// holds no key of ours, so it missed the broadcast, or was reset. Held back for a minute as the routine send is, the
+// retry would leave before the peer can read our key, and the first DM would fail right after our own announcement.
+void test_C31_recent_nodeinfo_broadcast_does_not_hold_back_the_one_a_refusal_asks_for(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    transmitHistory = TransmitHistory::getInstance();                    // fresh: nothing was loaded from disk
+    transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP); // our announcement just went out
+    // The routine send is held back for a minute after that...
+    TEST_ASSERT_FALSE_MESSAGE(nodeInfoModule->sendOurNodeInfo(REMOTE_NODE, false, 0, true),
+                              "fixture: the routine NodeInfo is held back for a minute after our last one");
+    // ...but a DM the addressee refuses for want of our key still gets it, and with it the retry.
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC3100031;
+    dm.want_ack = true;
+    pipelineRadio->reset();
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3100032, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "the refusal still gets our NodeInfo");
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRadio->lastSent.to);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id), "and the retry is armed");
+    TEST_ASSERT_NULL(pipelineService->getForPhone());
+}
+
 // C23: the authenticity gate answers before ReliableRouter::sniffReceived(), and it drops every undecodable frame
 // it addresses to us. That took the PKI_UNKNOWN_PUBKEY answer off the air: sniffReceived() still gives it, but a
 // radio-received frame never reached it. A sender whose key we do not hold then retransmitted blind until it gave
@@ -2385,53 +2512,61 @@ void test_C24_pki_dm_decrypts_once_the_senders_key_is_known(void)
 // our NodeInfo and then failing the send. That is the pairing, done at the expense of the packet that triggered it: the
 // first DM to any new peer was lost and had to be sent again. retryAfterNodeInfo() in src/mesh/ReliableRouter.cpp
 // keeps a text DM pending for one more attempt instead. The answer must not reach the phone, or the client shows a
-// failure the retry then overturns; the record must stay; and when the re-armed timer fires the DM must go out again,
-// after which its ACK reaches the phone like any other.
+// failure the retry then overturns; the record must stay; and when the re-armed timer fires the DM must go out again -
+// under a fresh id, see C30 - after which the answer to that attempt reaches the phone for the DM's own id.
 void test_C25_unknown_pubkey_answer_keeps_text_dm_pending_and_retries_it(void)
 {
     useNodeInfoModule();
     owner.public_key.size = 32;
     Time::setTestMillis(1000000);
-
     meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
     dm.id = 0xC2500025;
     dm.want_ack = true;
     pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
-
     runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC2500026, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
-
     TEST_ASSERT_NULL_MESSAGE(pipelineService->getForPhone(), "the answer must not fail the send at the phone");
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
     TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRadio->lastSent.to); // our NodeInfo to the peer
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouter->pendingCount());
+    // The addressee files the id it refused as handled, and answers a repeat of it as a duplicate without delivering
+    // it: the retry goes out under a fresh id, and the pending record with it.
+    const PacketId retryId = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryId, "the send must be pending under a retry id");
+    TEST_ASSERT_NOT_EQUAL_HEX32(dm.id, retryId);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRouter->pendingNextTx(LOCAL_NODE, dm.id));
     TEST_ASSERT_EQUAL_UINT32(1000000 + pipelineRadio->getRetransmissionMsec(&dm),
-                             pipelineRouter->pendingNextTx(LOCAL_NODE, dm.id));
-
+                             pipelineRouter->pendingNextTx(LOCAL_NODE, retryId));
     // The addressee answers every copy of the attempt it hears. Another copy before the retry is on the air changes
-    // nothing: the send is still pending, the phone still hears nothing, and the retry is not re-armed from scratch.
+    // nothing: the send is still pending under the same retry id, the phone still hears nothing, and the retry is not
+    // re-armed from scratch.
     Time::setTestMillis(1000500);
     runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC2500027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
     TEST_ASSERT_NULL(pipelineService->getForPhone());
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouter->pendingCount());
+    TEST_ASSERT_EQUAL_HEX32(retryId, pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id));
     TEST_ASSERT_LESS_THAN_UINT32(1000500 + pipelineRadio->getRetransmissionMsec(&dm),
-                                 pipelineRouter->pendingNextTx(LOCAL_NODE, dm.id));
-
+                                 pipelineRouter->pendingNextTx(LOCAL_NODE, retryId));
     pipelineRadio->reset();
-    Time::setTestMillis(pipelineRouter->pendingNextTx(LOCAL_NODE, dm.id));
+    Time::setTestMillis(pipelineRouter->pendingNextTx(LOCAL_NODE, retryId));
     pipelineRouter->runOnce();
-
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRadio->sendCalls);
-    TEST_ASSERT_EQUAL_HEX32(dm.id, pipelineRadio->lastSent.id);
+    TEST_ASSERT_EQUAL_HEX32(retryId, pipelineRadio->lastSent.id);
     TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRadio->lastSent.to);
     TEST_ASSERT_EQUAL_UINT32(1, pipelineRouter->pendingCount());
     TEST_ASSERT_NULL(pipelineService->getForPhone());
-
-    // The ACK for the retry settles the send, and is the phone's to see.
-    meshtastic_MeshPacket ack = makeRoutingAnswer(REMOTE_NODE, 0xC2500028, dm.id, meshtastic_Routing_Error_NONE);
+    // Nor does a copy that arrives once the retry is on the air: it is not the answer to the retry, and neither
+    // cancels the retry nor fails the send at the phone.
+    Time::setTestMillis(1000900);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC2500029, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_NULL_MESSAGE(pipelineService->getForPhone(), "a late copy of the refusal is not the phone's to see");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouter->pendingCount(), "a late copy of the refusal must not cancel the retry");
+    // The ACK for the retry settles the send, and is the phone's to see - for the id the client used.
+    meshtastic_MeshPacket ack = makeRoutingAnswer(REMOTE_NODE, 0xC2500028, retryId, meshtastic_Routing_Error_NONE);
     runPipelineIngress(ack);
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRouter->pendingCount());
     meshtastic_MeshPacket *delivered = takeFromPhone(ack.id);
     TEST_ASSERT_NOT_NULL_MESSAGE(delivered, "the ACK for the retry must reach the phone");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(dm.id, delivered->decoded.request_id, "the phone waits for the id it used");
     packetPool.release(delivered);
 }
 
@@ -2442,28 +2577,26 @@ void test_C26_second_unknown_pubkey_answer_is_final(void)
     useNodeInfoModule();
     owner.public_key.size = 32;
     Time::setTestMillis(1000000);
-
     meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
     dm.id = 0xC2600026;
     dm.want_ack = true;
     pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
-    const uint8_t attemptsBefore = pipelineRouter->pendingRetriesLeft(LOCAL_NODE, dm.id);
-
     runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC2600027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
-    TEST_ASSERT_EQUAL_UINT32(1, pipelineRouter->pendingCount());
-
-    Time::setTestMillis(pipelineRouter->pendingNextTx(LOCAL_NODE, dm.id));
+    const PacketId retryId = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryId, "the refusal must arm the retry");
+    const uint8_t attemptsBefore = pipelineRouter->pendingRetriesLeft(LOCAL_NODE, retryId);
+    Time::setTestMillis(pipelineRouter->pendingNextTx(LOCAL_NODE, retryId));
     pipelineRouter->runOnce(); // the retry goes out
-    TEST_ASSERT_EQUAL_HEX32(dm.id, pipelineRadio->lastSent.id);
-    TEST_ASSERT_EQUAL_UINT8(attemptsBefore - 1, pipelineRouter->pendingRetriesLeft(LOCAL_NODE, dm.id));
-
-    meshtastic_MeshPacket second = makeRoutingAnswer(REMOTE_NODE, 0xC2600028, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY);
+    TEST_ASSERT_EQUAL_HEX32(retryId, pipelineRadio->lastSent.id);
+    TEST_ASSERT_EQUAL_UINT8(attemptsBefore - 1, pipelineRouter->pendingRetriesLeft(LOCAL_NODE, retryId));
+    // The addressee's answer to that attempt bears the retry's id: it is final, and is the phone's to see for ours.
+    meshtastic_MeshPacket second =
+        makeRoutingAnswer(REMOTE_NODE, 0xC2600028, retryId, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY);
     runPipelineIngress(second);
-
     TEST_ASSERT_EQUAL_UINT32(0, pipelineRouter->pendingCount());
     meshtastic_MeshPacket *nak = takeFromPhone(second.id);
     TEST_ASSERT_NOT_NULL_MESSAGE(nak, "the final answer must reach the phone");
-    TEST_ASSERT_EQUAL_HEX32(dm.id, nak->decoded.request_id);
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(dm.id, nak->decoded.request_id, "the phone waits for the id it used");
     meshtastic_Routing routing = meshtastic_Routing_init_zero;
     TEST_ASSERT_TRUE(
         pb_decode_from_bytes(nak->decoded.payload.bytes, nak->decoded.payload.size, &meshtastic_Routing_msg, &routing));
@@ -3132,6 +3265,9 @@ void setup()
     RUN_TEST(test_C26_second_unknown_pubkey_answer_is_final);
     RUN_TEST(test_C27_unknown_pubkey_retry_is_for_text_from_the_addressee_only);
     RUN_TEST(test_C28_unknown_pubkey_answer_is_final_when_no_retry_could_succeed);
+    RUN_TEST(test_C29_unanswered_retry_fails_the_send_for_the_clients_id);
+    RUN_TEST(test_C30_refused_packet_does_not_count_as_seen);
+    RUN_TEST(test_C31_recent_nodeinfo_broadcast_does_not_hold_back_the_one_a_refusal_asks_for);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

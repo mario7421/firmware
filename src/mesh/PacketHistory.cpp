@@ -337,6 +337,17 @@ PacketHistory::PacketRecord *PacketHistory::find(NodeNum sender, PacketId id)
 }
 
 /** Insert/Replace oldest PacketRecord in recentPackets. */
+void PacketHistory::forget(NodeNum sender, PacketId id)
+{
+    PacketRecord *r = find(sender, id);
+    if (!r)
+        return;
+#if !MESHTASTIC_EXCLUDE_PKT_HISTORY_HASH
+    hashRemove(sender, id);
+#endif
+    memset(r, 0, sizeof(PacketRecord)); // id and sender 0 mark the record empty
+}
+
 void PacketHistory::insert(const PacketRecord &r)
 {
     uint32_t now_millis = millis(); // Should not jump with time changes

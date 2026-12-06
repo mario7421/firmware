@@ -23,6 +23,11 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
      */
     bool sendOurNodeInfo(NodeNum dest = NODENUM_BROADCAST, bool wantReplies = false, uint8_t channel = 0,
                          bool _shorterTimeout = false);
+    /**
+     * Our NodeInfo to one peer that just reported holding no key of ours. Unlike the routine send it is not held
+     * back because we announced ourselves a moment ago, which that peer evidently missed.
+     */
+    bool sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel);
 
     /**
      * Schedule an immediate NodeInfo periodic check.
@@ -58,6 +63,8 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
 
   private:
     bool shorterTimeout = false;
+    /// Set across the sendOurNodeInfo() call made by sendOurNodeInfoToPeerWithoutKey().
+    bool bypassThrottleOnce = false;
     /// Set across sendOurNodeInfo()'s own allocReply(), so the transmit stamp waits for an accepted send.
     bool deferHistoryStamp = false;
     bool suppressReplyForCurrentRequest = false;

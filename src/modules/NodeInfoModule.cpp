@@ -173,11 +173,11 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
             timeoutMs = hamMs;
     }
     uint32_t lastNodeInfo = transmitHistory ? transmitHistory->getLastSentToMeshMillis(meshtastic_PortNum_NODEINFO_APP) : 0;
-    if (!shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, timeoutMs)) {
+    if (!bypassThrottleOnce && !shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, timeoutMs)) {
         LOG_DEBUG("Skip send NodeInfo since we sent it <%us ago", timeoutMs / 1000);
         ignoreRequest = true; // Mark it as ignored for MeshModule
         return NULL;
-    } else if (shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, 60 * 1000)) {
+    } else if (!bypassThrottleOnce && shorterTimeout && lastNodeInfo && Throttle::isWithinTimespanMs(lastNodeInfo, 60 * 1000)) {
         // For interactive/urgent requests (e.g., user-triggered or implicit requests), use a shorter 60s timeout
         LOG_DEBUG("Skip send NodeInfo since we sent it <60s ago");
         ignoreRequest = true;
@@ -200,6 +200,14 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
             transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
         return allocDataProtobuf(u);
     }
+}
+
+bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel)
+{
+    bypassThrottleOnce = true;
+    const bool sent = sendOurNodeInfo(dest, false, channel, true);
+    bypassThrottleOnce = false;
+    return sent;
 }
 
 void NodeInfoModule::pruneLastNodeInfoCache()
