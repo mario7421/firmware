@@ -43,6 +43,11 @@ struct PendingPacket {
     /** Initial remaining retry count, used to detect whether a retry has fired. */
     uint8_t initialNumRetransmissions = 0;
 
+    /** Set once a PKI_UNKNOWN_PUBKEY answer re-armed this send, with the retry count at that moment: the count changes only
+     * once the retry is on the air, which tells another copy of that answer from the answer to the retry, which is final. */
+    bool retriedAfterNodeInfo = false;
+    uint8_t retriesAtNodeInfoRetry = 0;
+
     PendingPacket() {}
     explicit PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions);
 };

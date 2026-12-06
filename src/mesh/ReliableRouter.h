@@ -23,6 +23,8 @@ class ReliableRouter : public NextHopRouter
 
     virtual meshtastic_MeshPacket_AckProofStatus ackProofStatusFor(const meshtastic_MeshPacket &p) const override;
 
+    virtual bool tookRoutingAnswer(const meshtastic_MeshPacket *p) override;
+
   protected:
     /**
      * Look for acks/naks or someone retransmitting us
@@ -55,6 +57,10 @@ class ReliableRouter : public NextHopRouter
      * destination, so it is never held to the sender check.
      */
     bool ackProofPermitsAction(const meshtastic_MeshPacket *p, PacketId originalId, bool isAck);
+
+    /** A pending text DM whose addressee answered PKI_UNKNOWN_PUBKEY gets one more attempt after our NodeInfo. True when
+     * the answer was consumed to that end, false when it settles the send as any other NAK would. */
+    bool retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id);
 
     /** The last verdict ackProofPermitsAction() reached, keyed by the ack that carried it. */
     struct AckProofVerdict {

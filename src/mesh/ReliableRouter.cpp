@@ -119,7 +119,8 @@ bool ReliableRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
  * forward the ack to the application layer.
  *
  * If we receive a nak packet (do check wasSeenRecently), clear out any retransmissions
- * and forward the nak to the application layer.
+ * and forward the nak to the application layer. The PKI_UNKNOWN_PUBKEY answer to a text DM
+ * is the exception while it can be retried after our NodeInfo: that send stays pending.
  *
  * Otherwise, let superclass handle it.
  */
@@ -149,11 +150,9 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                         // stop the immediate relayer's retransmissions.
                         sendAckNak(meshtastic_Routing_Error_NONE, getFrom(p), p->id, p->channel, 0);
                     }
-                } else if (p->which_payload_variant == meshtastic_MeshPacket_encrypted_tag && p->channel == 0 &&
-                           (nodeDB->getMeshNode(p->from) == nullptr || nodeDB->getMeshNode(p->from)->public_key.size == 0)) {
+                } else if (isPkiFromUnknownKey(p)) {
                     LOG_INFO("PKI packet from unknown node, send PKI_UNKNOWN_PUBKEY");
-                    sendAckNak(meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY, getFrom(p), p->id, channels.getPrimaryIndex(),
-                               routingModule->getHopLimitForResponse(*p));
+                    nakUnknownPublicKey(p);
                 } else {
                     // Send a 'NO_CHANNEL' error on the primary channel if want_ack packet destined for us cannot be decoded
                     sendAckNak(meshtastic_Routing_Error_NO_CHANNEL, getFrom(p), p->id, channels.getPrimaryIndex(),
@@ -185,15 +184,21 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
             // any other bearer only reports delivery. Our own NAKs are minted INTERNAL and always stop.
             !(isFromUs(p) && p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL &&
               !isLoRaTransport(p->transport_mechanism))) {
-            LOG_DEBUG("Received a %s for 0x%08x, stopping retransmissions", ackId ? "ACK" : "NAK", ackId);
             if (ackId) {
+                LOG_DEBUG("Received a ACK for 0x%08x, stopping retransmissions", ackId);
                 stopRetransmission(p->to, ackId);
                 // M3: an end-to-end ACK proves the directed route to the ACK's sender currently works,
                 // so clear its failure count and refresh freshness (keeps a good route pinned).
                 if (!isBroadcast(getFrom(p)))
                     noteRouteSuccess(getFrom(p), Time::stampMillis());
             } else {
-                stopRetransmission(p->to, nakId);
+                // The addressee lacking our key gets our NodeInfo (sent above) and one more attempt instead of this answer.
+                const bool keepsPending =
+                    c->error_reason == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY && retryAfterNodeInfo(p, nakId);
+                if (!keepsPending) {
+                    LOG_DEBUG("Received a NAK for 0x%08x, stopping retransmissions", nakId);
+                    stopRetransmission(p->to, nakId);
+                }
             }
         }
     }
@@ -310,6 +315,39 @@ bool ReliableRouter::ackProofPermitsAction(const meshtastic_MeshPacket *p, Packe
     (void)isAck;
 #endif
     return true;
+}
+
+bool ReliableRouter::retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id)
+{
+    PendingPacket *orig = findPendingPacket(nak->to, id);
+    // Only the node we addressed can be missing our key, and only a text DM waits for it.
+    if (!orig || getFrom(nak) != orig->packet->to ||
+        !IS_ONE_OF(orig->packet->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP,
+                   meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP))
+        return false;
+
+    if (orig->retriedAfterNodeInfo) {
+        // The addressee answers every copy of an attempt it hears: before the retry is on the air this is another of those
+        // and changes nothing; afterwards it answers the retry, and is final.
+        return orig->numRetransmissions == orig->retriesAtNodeInfoRetry;
+    }
+    // One extra attempt needs one to be left, and our NodeInfo to carry the key the addressee would decrypt it with.
+    if (orig->numRetransmissions == 0 || !nodeInfoModule || owner.public_key.size != 32)
+        return false;
+    orig->retriedAfterNodeInfo = true;
+    orig->retriesAtNodeInfoRetry = orig->numRetransmissions;
+    setNextTx(orig);
+    LOG_INFO("Retry 0x%08x to 0x%08x after our NodeInfo", id, orig->packet->to);
+    return true;
+}
+
+bool ReliableRouter::tookRoutingAnswer(const meshtastic_MeshPacket *p)
+{
+    // Modules also see encrypted frames, which carry no request id.
+    if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return false;
+    const PendingPacket *orig = findPendingPacket(p->to, p->decoded.request_id);
+    return orig && orig->retriedAfterNodeInfo && orig->numRetransmissions == orig->retriesAtNodeInfoRetry;
 }
 
 /**

@@ -32,7 +32,8 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
 
     // FIXME - move this to a non promsicious PhoneAPI module?
     // Note: we are careful not to send back packets that started with the phone back to the phone
-    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0)) {
+    // An answer the router consumed, having armed a retry instead of failing our send, stays off the phone.
+    if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) && !router->tookRoutingAnswer(&mp)) {
         printPacket("Delivering rx packet", &mp);
         service->handleFromRadio(&mp);
     }
