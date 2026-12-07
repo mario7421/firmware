@@ -429,10 +429,8 @@ bool NextHopRouter::stopRetransmission(GlobalPacketId key)
 
         // A send retried under a fresh id stays known by both once its record goes: answers to it may still come
         // under either.
-        if (old->retryOriginalId) {
-            settledRetries[settledRetryNext] = {key.node, old->retryOriginalId, key.id};
-            settledRetryNext = (settledRetryNext + 1) % SETTLED_RETRIES;
-        }
+        if (old->retryOriginalId)
+            rememberSettledRetry(key.node, old->retryOriginalId, key.id);
 
         // Regardless of whether or not we canceled this packet from the txQueue, remove it from our pending list so it
         // doesn't get scheduled again. (This is the core of stopRetransmission.)
@@ -448,10 +446,29 @@ bool NextHopRouter::stopRetransmission(GlobalPacketId key)
         return false;
 }
 
+void NextHopRouter::rememberSettledRetry(NodeNum from, PacketId originalId, PacketId retryId)
+{
+    // Inside its lifetime an entry is only pushed out by SETTLED_RETRIES retried sends that settle, and the oldest
+    // goes first.
+    const uint32_t now = Time::getMillis();
+    uint8_t slot = 0;
+    for (uint8_t i = 0; i < SETTLED_RETRIES; i++) {
+        if (!settledRetries[i].retryId ||
+            !Throttle::isWithinTimespanMs(settledRetries[i].settledAtMs, SETTLED_RETRY_LIFETIME_MS)) {
+            slot = i; // free, or expired
+            break;
+        }
+        if (now - settledRetries[i].settledAtMs > now - settledRetries[slot].settledAtMs)
+            slot = i; // older than the oldest so far
+    }
+    settledRetries[slot] = {from, originalId, retryId, now};
+}
+
 const NextHopRouter::SettledRetry *NextHopRouter::findSettledRetry(NodeNum from, PacketId id) const
 {
     for (const SettledRetry &send : settledRetries)
-        if (send.retryId && send.from == from && (id == send.retryId || id == send.originalId))
+        if (send.retryId && send.from == from && (id == send.retryId || id == send.originalId) &&
+            Throttle::isWithinTimespanMs(send.settledAtMs, SETTLED_RETRY_LIFETIME_MS))
             return &send;
     return nullptr;
 }

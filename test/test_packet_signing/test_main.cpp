@@ -208,6 +208,8 @@ class AuthPipelineRouter : public ReliableRouter
         return entry ? entry->initialNumRetransmissions + 1 : 0;
     }
     size_t pendingCount() const { return pending.size(); }
+    static constexpr uint32_t settledLifetimeMs() { return SETTLED_RETRY_LIFETIME_MS; }
+    static constexpr uint8_t settledSlots() { return SETTLED_RETRIES; }
     /// The id the send that first went out under originalId is pending under now (0 unless it was retried).
     PacketId pendingRetryId(NodeNum from, PacketId originalId)
     {
@@ -226,7 +228,6 @@ class AuthPipelineRouter : public ReliableRouter
         pending.clear();
         for (auto &send : settledRetries)
             send = {};
-        settledRetryNext = 0;
     }
 };
 
@@ -2723,6 +2724,53 @@ void test_C36_held_back_nodeinfo_leaves_the_waiting_one_alone(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->cancelCalls, "a replacement cancels what it replaces");
 }
 
+// C37: the settled record has a bound. An entry lives SETTLED_RETRY_LIFETIME_MS and no longer: a refusal that comes
+// later than that is not held back, and the ids no longer re-address an answer, so they cannot shadow later ones.
+// Inside that lifetime only SETTLED_RETRIES further retried sends that settle push an entry out, the oldest first.
+void test_C37_settled_retries_expire_and_the_oldest_is_evicted_first(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    // Nine retried sends settle one after the other: each refused once, then answered.
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.want_ack = true;
+    PacketId retryIds[9];
+    for (int i = 0; i < 9; i++) {
+        dm.id = 0xC3700100 + i;
+        pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+        runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700200 + i, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+        retryIds[i] = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryIds[i], "fixture: the refusal arms the retry");
+        runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700300 + i, retryIds[i], meshtastic_Routing_Error_NONE));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "fixture: the send settled");
+    }
+    // A late refusal of the first attempt of each of the nine sends.
+    for (int i = 0; i < 9; i++) {
+        Time::setTestMillis(1001000 + i);
+        runPipelineIngress(
+            makeRoutingAnswer(REMOTE_NODE, 0xC3700400 + i, 0xC3700100 + i, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    }
+    // The ninth send pushed out the oldest record, the first send's: its late refusal is stale news that the phone
+    // now hears. The other eight are still kept from it.
+    std::vector<PacketId> seen = routingAnswersForPhone();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "only the evicted send's late refusal reaches the phone");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700100, seen[0], "and that is the oldest send's");
+    // While the newest record lives, an answer under its retry id is still reported for ours...
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700500, retryIds[8], meshtastic_Routing_Error_NONE));
+    seen = routingAnswersForPhone();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "a later answer to the newest retry is the phone's to see");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700108, seen[0], "for the id the client used");
+    // ...and no longer once it has expired.
+    Time::setTestMillis(1001000 + pipelineRouter->settledLifetimeMs() + 5000);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700600, retryIds[8], meshtastic_Routing_Error_NONE));
+    seen = routingAnswersForPhone();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "an expired record still lets the answer through");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(retryIds[8], seen[0], "under the id it came with");
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700700, 0xC3700108, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "and no longer holds back a refusal");
+}
+
 // C25: the C23 answer reaches the sender as a PKI_UNKNOWN_PUBKEY NAK, and sniffReceived() answered it by sending
 // our NodeInfo and then failing the send. That is the pairing, done at the expense of the packet that triggered it: the
 // first DM to any new peer was lost and had to be sent again. retryAfterNodeInfo() in src/mesh/ReliableRouter.cpp
@@ -3488,6 +3536,7 @@ void setup()
     RUN_TEST(test_C34_answers_to_a_settled_retry_are_still_its_own);
     RUN_TEST(test_C35_own_nak_under_the_retry_id_is_reported_for_the_clients_id);
     RUN_TEST(test_C36_held_back_nodeinfo_leaves_the_waiting_one_alone);
+    RUN_TEST(test_C37_settled_retries_expire_and_the_oldest_is_evicted_first);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

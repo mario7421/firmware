@@ -139,10 +139,14 @@ class NextHopRouter : public FloodingRouter
         NodeNum from = 0;        // the client the send was filed under
         PacketId originalId = 0; // the id the client gave it, which its phone waits for
         PacketId retryId = 0;    // the id the addressee answers
+        uint32_t settledAtMs = 0;
     };
-    static constexpr uint8_t SETTLED_RETRIES = 4;
+    // A refusal of the first id is minted before the addressee had our NodeInfo, within seconds of the retry being
+    // armed; only queues on the way back can hold it up. Ten minutes outlasts that with room to spare, and an entry
+    // that old expires, so that its ids cannot shadow later ones.
+    static constexpr uint32_t SETTLED_RETRY_LIFETIME_MS = 10 * 60 * 1000;
+    static constexpr uint8_t SETTLED_RETRIES = 8;
     SettledRetry settledRetries[SETTLED_RETRIES] = {};
-    uint8_t settledRetryNext = 0; // the slot the next one takes, the oldest first
 
     /**
      * Per-destination route health (M3). Bounded array, reuse-oldest eviction. RAM-only.
@@ -206,6 +210,8 @@ class NextHopRouter : public FloodingRouter
     bool stopRetransmission(GlobalPacketId p);
     /** The retried send, settled, that an answer to this id is about, or none. */
     const SettledRetry *findSettledRetry(NodeNum from, PacketId id) const;
+    /** Files a retried send as settled: a free slot, then an expired entry, then the oldest. */
+    void rememberSettledRetry(NodeNum from, PacketId originalId, PacketId retryId);
 
     /**
      * Do any retransmissions that are scheduled (FIXME - for the time being called from loop)
