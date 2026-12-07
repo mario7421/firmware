@@ -3,6 +3,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "NodeStatus.h"
+#include "RadioInterface.h"
 #include "Router.h"
 #include "TransmitHistory.h"
 #include "UptimeClock.h"
@@ -235,6 +236,7 @@ bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t chann
 
 bool NodeInfoModule::isQueuedFor(NodeNum dest) const
 {
+    static_assert(QUEUED_NODEINFOS >= MAX_TX_QUEUE, "one record per NodeInfo that can be waiting in the queue");
     for (const QueuedNodeInfo &sent : queuedNodeInfos)
         if (sent.dest == dest && sent.id && router->findInTxQueue(nodeDB->getNodeNum(), sent.id))
             return true;

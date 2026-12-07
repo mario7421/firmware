@@ -16,7 +16,9 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
         NodeNum dest = NODENUM_BROADCAST;
         PacketId id = 0;
     };
-    static constexpr uint8_t QUEUED_NODEINFOS = 8;
+    // One per packet the transmit queue can hold (MAX_TX_QUEUE): no more of our NodeInfos can be waiting at once, so
+    // a waiting one is never pushed out of the record.
+    static constexpr uint8_t QUEUED_NODEINFOS = 16;
     QueuedNodeInfo queuedNodeInfos[QUEUED_NODEINFOS] = {};
     uint8_t queuedNodeInfoNext = 0;
 
