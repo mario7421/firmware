@@ -184,6 +184,8 @@ class AuthPipelineRouter : public ReliableRouter
     void remember(const meshtastic_MeshPacket *p) { wasSeenRecently(p, true); }
     void forgetRelayer(uint8_t relay, PacketId id, NodeNum from) { removeRelayer(relay, id, from); }
     bool handleUpgrade(meshtastic_MeshPacket *p) { return perhapsHandleUpgradedPacket(p); }
+    /// What the router does with a rebroadcast of one of our own packets that we overhear.
+    void implicitAck(const meshtastic_MeshPacket *p) { perhapsGenerateImplicitAckForOwnOverheard(p); }
     void addPending(const meshtastic_MeshPacket &p, uint32_t nextTx, uint8_t retries = NUM_INTERMEDIATE_RETX)
     {
         auto *copy = packetPool.allocCopy(p);
@@ -2771,6 +2773,97 @@ void test_C37_settled_retries_expire_and_the_oldest_is_evicted_first(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "and no longer holds back a refusal");
 }
 
+// C38: the NodeInfo a retry waits on travels no slower than the retry. The transmit queue is ordered by priority, and
+// stably within one priority, so the NodeInfo goes first only if the retry, queued later, cannot pass it.
+void test_C38_nodeinfo_a_retry_waits_on_takes_the_retrys_priority(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC3800026;
+    dm.want_ack = true;
+    dm.priority = meshtastic_MeshPacket_Priority_RELIABLE; // what the usual clients give a text DM
+    pipelineRadio->reset();
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3800027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->sendCalls, "fixture: the refusal queued our NodeInfo");
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(dm.priority, pipelineRadio->lastSent.priority,
+                                    "the NodeInfo must not be behind the retry in the transmit queue");
+    // A send without a priority of its own leaves the NodeInfo at its routine one.
+    dm.id = 0xC3800028;
+    dm.priority = meshtastic_MeshPacket_Priority_UNSET;
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3800029, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(meshtastic_MeshPacket_Priority_DEFAULT, pipelineRadio->lastSent.priority,
+                                    "and does not raise it above the routine one");
+}
+
+// C39: our own retry, heard back on another bearer, is taken as an implicit ACK that reports delivery but leaves the
+// LoRa retries running. No record is settled by it, and it still has to reach the phone for the id the client used,
+// not under the retry's.
+void test_C39_implicit_ack_for_a_pending_retry_is_reported_for_the_clients_id(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.id = 0xC3900026;
+    dm.want_ack = true;
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3900027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    const PacketId retryId = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryId, "fixture: the refusal arms the retry");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, routingAnswersForPhone().size(), "fixture: the phone has heard nothing");
+    // A relay's rebroadcast of our retry, heard on another bearer: the router mints the implicit ACK for it, which
+    // reaches the phone the way it does on a node.
+    pipelineRouting->relayToLocal = true;
+    meshtastic_MeshPacket rebroadcast = dm;
+    rebroadcast.id = retryId;
+    rebroadcast.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    pipelineRouter->implicitAck(&rebroadcast);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRouter->pendingCount(),
+                                     "an implicit ACK on another bearer keeps the LoRa retries");
+    std::vector<PacketId> seen = routingAnswersForPhone();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "it does report delivery");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(dm.id, seen[0], "for the id the client used, not under the retry's");
+}
+
+// C40: sendOurNodeInfo() keeps the id of one queued NodeInfo and cancels it when a newer one is ready. With refusals
+// from two peers before the first NodeInfo leaves, the NodeInfo queued for the first peer used to be removed by the
+// one for the second, and the first retry went out without our key. A NodeInfo queued for one node is that node's
+// copy: only the next broadcast or the next one to the same node replaces it.
+void test_C40_nodeinfo_queued_for_another_node_is_left_alone(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.want_ack = true;
+    dm.id = 0xC4000026;
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC4000027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE, pipelineRadio->lastSent.to); // our NodeInfo for the first peer
+    pipelineRadio->reset();
+    // The second peer refuses a DM of ours before that NodeInfo has left.
+    dm.id = 0xC4000028;
+    meshtastic_MeshPacket toOther = dm;
+    toOther.to = REMOTE_NODE + 1;
+    pipelineRouter->addPending(toOther, Time::getMillis() + 3600000UL);
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE + 1, 0xC4000029, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    TEST_ASSERT_EQUAL_HEX32(REMOTE_NODE + 1, pipelineRadio->lastSent.to);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->cancelCalls, "the NodeInfo queued for the first peer must stay");
+    // Nor does a broadcast remove it...
+    TEST_ASSERT_TRUE(nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(NODENUM_BROADCAST, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->cancelCalls, "a broadcast leaves a queued copy for one node alone");
+    // ...while a queued broadcast, or a copy for the same node, is still replaced by the next one.
+    TEST_ASSERT_TRUE(nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(REMOTE_NODE + 1, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->cancelCalls, "fixture: the broadcast is replaced");
+    TEST_ASSERT_TRUE(nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(REMOTE_NODE + 1, 0));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRadio->cancelCalls, "and so is a copy for the same node");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, pipelineRouter->pendingCount(), "both retries are still armed");
+}
+
 // C25: the C23 answer reaches the sender as a PKI_UNKNOWN_PUBKEY NAK, and sniffReceived() answered it by sending
 // our NodeInfo and then failing the send. That is the pairing, done at the expense of the packet that triggered it: the
 // first DM to any new peer was lost and had to be sent again. retryAfterNodeInfo() in src/mesh/ReliableRouter.cpp
@@ -3537,6 +3630,9 @@ void setup()
     RUN_TEST(test_C35_own_nak_under_the_retry_id_is_reported_for_the_clients_id);
     RUN_TEST(test_C36_held_back_nodeinfo_leaves_the_waiting_one_alone);
     RUN_TEST(test_C37_settled_retries_expire_and_the_oldest_is_evicted_first);
+    RUN_TEST(test_C38_nodeinfo_a_retry_waits_on_takes_the_retrys_priority);
+    RUN_TEST(test_C39_implicit_ack_for_a_pending_retry_is_reported_for_the_clients_id);
+    RUN_TEST(test_C40_nodeinfo_queued_for_another_node_is_left_alone);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

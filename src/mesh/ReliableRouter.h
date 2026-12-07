@@ -61,9 +61,10 @@ class ReliableRouter : public NextHopRouter
     /** The pending send that first went out under this id, now that it is being retried under a fresh one. */
     PendingPacket *findPendingByOriginalId(NodeNum from, PacketId id);
 
-    /** Whether a PKI_UNKNOWN_PUBKEY answer gets one more attempt after our NodeInfo: it must come from the node a text
-     * DM of ours is pending for, which is not yet retried, with an attempt to spare and a key of ours to send. */
-    bool canRetryAfterNodeInfo(const meshtastic_MeshPacket *answer) const;
+    /** The pending text DM that a PKI_UNKNOWN_PUBKEY answer gets one more attempt after our NodeInfo, or none: the
+     * answer must come from the node the DM was addressed to, the DM must not be retried yet, with an attempt to spare
+     * and a key of ours to send. */
+    PendingPacket *refusedSend(const meshtastic_MeshPacket *answer);
     /** Arms that attempt for the send the answer refuses. True when the answer was consumed to that end, false when it
      * settles the send as any other NAK would. */
     bool retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id);

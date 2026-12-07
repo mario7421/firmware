@@ -9,6 +9,7 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
 {
     /// The id of the last packet we sent, to allow us to cancel it if we make something fresher
     PacketId prevPacketId = 0;
+    NodeNum prevPacketDest = NODENUM_BROADCAST; // where prevPacketId was going
 
     uint32_t currentGeneration = 0;
 
@@ -27,7 +28,8 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
      * Our NodeInfo to one peer that just reported holding no key of ours. Unlike the routine send it is not held
      * back because we announced ourselves a moment ago, which that peer evidently missed.
      */
-    bool sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel);
+    bool sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel,
+                                         meshtastic_MeshPacket_Priority priority = meshtastic_MeshPacket_Priority_UNSET);
 
     /**
      * Schedule an immediate NodeInfo periodic check.
@@ -65,6 +67,8 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
     bool shorterTimeout = false;
     /// Set across the sendOurNodeInfo() call made by sendOurNodeInfoToPeerWithoutKey().
     bool bypassThrottleOnce = false;
+    /// Priority of the send whose retry waits on this NodeInfo: it travels no slower than that send.
+    meshtastic_MeshPacket_Priority retryPriority = meshtastic_MeshPacket_Priority_UNSET;
     /// Set across sendOurNodeInfo()'s own allocReply(), so the transmit stamp waits for an accepted send.
     bool deferHistoryStamp = false;
     bool suppressReplyForCurrentRequest = false;

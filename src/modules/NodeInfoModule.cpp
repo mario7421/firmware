@@ -95,10 +95,11 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
     deferHistoryStamp = false;
 
     if (p) { // Check whether we didn't ignore it
-        // cancel any not yet sent (now stale) NodeInfo packets. Only once this one is ready: a send that the throttle
-        // holds back must not take the one still waiting with it.
-        if (prevPacketId) // if we wrap around to zero, we'll simply fail to cancel in that rare case (no big deal)
-            service->cancelSending(prevPacketId);
+        // cancel any not yet sent (now stale) NodeInfo packets: the last broadcast, or the last one to this very node.
+        // Only once this one is ready: a send that the throttle holds back must not take the one still waiting with it.
+        // One queued for another node is that node's copy, and stays.
+        if (prevPacketId && (prevPacketDest == NODENUM_BROADCAST || prevPacketDest == dest))
+            service->cancelSending(prevPacketId); // if we wrap around to zero, we'll simply fail to cancel in that rare case
         p->to = dest;
         bool requestWantResponse = (config.device.role != meshtastic_Config_DeviceConfig_Role_TRACKER &&
                                     config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&
@@ -109,12 +110,17 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
             p->priority = meshtastic_MeshPacket_Priority_DEFAULT;
         else
             p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
+        // The NodeInfo a retry waits on travels no slower than that retry: in the transmit queue a later packet of a
+        // higher priority goes ahead of one already waiting.
+        if (bypassThrottleOnce && retryPriority > p->priority)
+            p->priority = retryPriority;
         if (channel > 0) {
             LOG_DEBUG("Send ourNodeInfo to channel %d", channel);
             p->channel = channel;
         }
 
         prevPacketId = p->id;
+        prevPacketDest = dest;
 
         const ErrorCode res = service->sendToMesh(p);
         shorterTimeout = false;
@@ -203,11 +209,13 @@ meshtastic_MeshPacket *NodeInfoModule::allocReply()
     }
 }
 
-bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel)
+bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel, meshtastic_MeshPacket_Priority priority)
 {
     bypassThrottleOnce = true;
+    retryPriority = priority;
     const bool sent = sendOurNodeInfo(dest, false, channel, true);
     bypassThrottleOnce = false;
+    retryPriority = meshtastic_MeshPacket_Priority_UNSET;
     return sent;
 }
 

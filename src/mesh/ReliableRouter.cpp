@@ -174,8 +174,11 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                 // now. Any other such answer - one for a send we no longer hold, a repeat of one that already armed the
                 // retry, the one for the retry itself - gets the routine NodeInfo, so that answers cannot each force one
                 // out whatever our interval says.
-                nodeInfoSent = canRetryAfterNodeInfo(p) ? nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(p->from, p->channel)
-                                                        : nodeInfoModule->sendOurNodeInfo(p->from, false, p->channel, true);
+                // It goes at the retry's priority, ahead of it in the transmit queue.
+                PendingPacket *refused = refusedSend(p);
+                nodeInfoSent =
+                    refused ? nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(p->from, p->channel, refused->packet->priority)
+                            : nodeInfoModule->sendOurNodeInfo(p->from, false, p->channel, true);
             }
         }
         // An answer bearing the id our send first went out under, while that send is being retried under a fresh one, is
@@ -333,10 +336,8 @@ bool ReliableRouter::ackProofPermitsAction(const meshtastic_MeshPacket *p, Packe
 
 bool ReliableRouter::retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id)
 {
-    // Which sends qualify, and why: canRetryAfterNodeInfo().
-    if (!canRetryAfterNodeInfo(nak))
-        return false;
-    PendingPacket *orig = findPendingPacket(nak->to, id);
+    // Which sends qualify, and why: refusedSend().
+    PendingPacket *orig = refusedSend(nak);
     if (!orig)
         return false;
     // The addressee files the id it refused as handled: sent again under that id, the retry would be answered as a
@@ -369,17 +370,19 @@ PendingPacket *ReliableRouter::findPendingByOriginalId(NodeNum from, PacketId id
     return nullptr;
 }
 
-bool ReliableRouter::canRetryAfterNodeInfo(const meshtastic_MeshPacket *answer) const
+PendingPacket *ReliableRouter::refusedSend(const meshtastic_MeshPacket *answer)
 {
     const auto send = pending.find(GlobalPacketId(answer->to, answer->decoded.request_id));
-    const PendingPacket *orig = send == pending.end() ? nullptr : &send->second;
+    PendingPacket *orig = send == pending.end() ? nullptr : &send->second;
     // Only the node we addressed can be missing our key, and only a text DM waits for it.
     // One retry: an answer bearing the retry's own id is the addressee's verdict on that retry, and is final.
     // One extra attempt needs one to be left, and our NodeInfo to carry the key the addressee would decrypt it with.
     return orig && getFrom(answer) == orig->packet->to && !orig->retriedAfterNodeInfo &&
-           IS_ONE_OF(orig->packet->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP,
-                     meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
-           orig->numRetransmissions > 0 && nodeInfoModule && owner.public_key.size == 32;
+                   IS_ONE_OF(orig->packet->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP,
+                             meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
+                   orig->numRetransmissions > 0 && nodeInfoModule && owner.public_key.size == 32
+               ? orig
+               : nullptr;
 }
 
 bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtastic_Routing *c)
@@ -398,6 +401,13 @@ bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtasti
     // the phone while the retry is still out: not the phone's to see.
     if (!own && findPendingByOriginalId(p->to, answerFor))
         return true;
+    // Our own retry heard back on another bearer is an implicit ACK that leaves the LoRa retries running, so nothing
+    // is settled by it. It still reports delivery, for ours.
+    const PendingPacket *active = findPendingPacket(p->to, answerFor);
+    if (active && active->retryOriginalId) {
+        p->decoded.request_id = active->retryOriginalId;
+        return false;
+    }
     // The addressee answers every copy of the retry it hears, and only the first of those settles the send. The rest
     // are that send's answer all the same, and reach the phone for the id the client used. A refusal of the first
     // attempt that arrives only then would fail at the phone a send that is done: stale news, kept from it.
