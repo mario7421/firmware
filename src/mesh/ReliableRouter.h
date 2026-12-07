@@ -24,7 +24,7 @@ class ReliableRouter : public NextHopRouter
     virtual meshtastic_MeshPacket_AckProofStatus ackProofStatusFor(const meshtastic_MeshPacket &p) const override;
 
     /** Decides whether a routing answer is the phone's to see; may re-address it to the id the client used. */
-    virtual bool tookRoutingAnswer(meshtastic_MeshPacket *p) override;
+    virtual bool tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtastic_Routing *c) override;
 
   protected:
     /**
@@ -60,11 +60,12 @@ class ReliableRouter : public NextHopRouter
     bool ackProofPermitsAction(const meshtastic_MeshPacket *p, PacketId originalId, bool isAck);
     /** The pending send that first went out under this id, now that it is being retried under a fresh one. */
     PendingPacket *findPendingByOriginalId(NodeNum from, PacketId id);
-    /** Note the id the client used for a send whose answer came under the id of its retry. */
-    void noteRetryAnswer(NodeNum from, PacketId retryId);
 
-    /** A pending text DM whose addressee answered PKI_UNKNOWN_PUBKEY gets one more attempt after our NodeInfo. True when
-     * the answer was consumed to that end, false when it settles the send as any other NAK would. */
+    /** Whether a PKI_UNKNOWN_PUBKEY answer gets one more attempt after our NodeInfo: it must come from the node a text
+     * DM of ours is pending for, which is not yet retried, with an attempt to spare and a key of ours to send. */
+    bool canRetryAfterNodeInfo(const meshtastic_MeshPacket *answer) const;
+    /** Arms that attempt for the send the answer refuses. True when the answer was consumed to that end, false when it
+     * settles the send as any other NAK would. */
     bool retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id);
 
     /** The last verdict ackProofPermitsAction() reached, keyed by the ack that carried it. */
@@ -74,10 +75,4 @@ class ReliableRouter : public NextHopRouter
         meshtastic_MeshPacket_AckProofStatus status = meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
     };
     AckProofVerdict lastAckProof;
-    /** The id the client gave a retried send, keyed by the id its answer came under. */
-    struct RetryAnswer {
-        NodeNum from = 0;
-        PacketId retryId = 0;
-        PacketId originalId = 0;
-    } lastRetryAnswer;
 };

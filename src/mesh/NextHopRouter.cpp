@@ -427,6 +427,13 @@ bool NextHopRouter::stopRetransmission(GlobalPacketId key)
             }
         }
 
+        // A send retried under a fresh id stays known by both once its record goes: answers to it may still come
+        // under either.
+        if (old->retryOriginalId) {
+            settledRetries[settledRetryNext] = {key.node, old->retryOriginalId, key.id};
+            settledRetryNext = (settledRetryNext + 1) % SETTLED_RETRIES;
+        }
+
         // Regardless of whether or not we canceled this packet from the txQueue, remove it from our pending list so it
         // doesn't get scheduled again. (This is the core of stopRetransmission.)
         auto numErased = pending.erase(key);
@@ -439,6 +446,14 @@ bool NextHopRouter::stopRetransmission(GlobalPacketId key)
         return true;
     } else
         return false;
+}
+
+const NextHopRouter::SettledRetry *NextHopRouter::findSettledRetry(NodeNum from, PacketId id) const
+{
+    for (const SettledRetry &send : settledRetries)
+        if (send.retryId && send.from == from && (id == send.retryId || id == send.originalId))
+            return &send;
+    return nullptr;
 }
 
 /**

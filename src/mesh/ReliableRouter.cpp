@@ -127,7 +127,6 @@ bool ReliableRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
 void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtastic_Routing *c)
 {
     lastAckProof = {};
-    lastRetryAnswer = {};
     if (isToUs(p)) { // ignore ack/nak/want_ack packets that are not address to us (we only handle 0 hop reliability)
         if (!MeshModule::currentReply) {
             if (p->want_ack) {
@@ -171,7 +170,12 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
             c->error_reason == meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY) {
             if (owner.public_key.size == 32) {
                 LOG_INFO("PKI decrypt failure, send a NodeInfo");
-                nodeInfoSent = nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(p->from, p->channel);
+                // Only the refusal that arms a retry gets our NodeInfo ahead of its interval: that retry needs the key
+                // now. Any other such answer - one for a send we no longer hold, a repeat of one that already armed the
+                // retry, the one for the retry itself - gets the routine NodeInfo, so that answers cannot each force one
+                // out whatever our interval says.
+                nodeInfoSent = canRetryAfterNodeInfo(p) ? nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(p->from, p->channel)
+                                                        : nodeInfoModule->sendOurNodeInfo(p->from, false, p->channel, true);
             }
         }
         // An answer bearing the id our send first went out under, while that send is being retried under a fresh one, is
@@ -196,7 +200,6 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
               !isLoRaTransport(p->transport_mechanism))) {
             if (ackId) {
                 LOG_DEBUG("Received a ACK for 0x%08x, stopping retransmissions", ackId);
-                noteRetryAnswer(p->to, ackId);
                 stopRetransmission(p->to, ackId);
                 // M3: an end-to-end ACK proves the directed route to the ACK's sender currently works,
                 // so clear its failure count and refresh freshness (keeps a good route pinned).
@@ -208,7 +211,6 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                                           retryAfterNodeInfo(p, nakId);
                 if (!keepsPending) {
                     LOG_DEBUG("Received a NAK for 0x%08x, stopping retransmissions", nakId);
-                    noteRetryAnswer(p->to, nakId);
                     stopRetransmission(p->to, nakId);
                 }
             }
@@ -331,18 +333,11 @@ bool ReliableRouter::ackProofPermitsAction(const meshtastic_MeshPacket *p, Packe
 
 bool ReliableRouter::retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id)
 {
+    // Which sends qualify, and why: canRetryAfterNodeInfo().
+    if (!canRetryAfterNodeInfo(nak))
+        return false;
     PendingPacket *orig = findPendingPacket(nak->to, id);
-    // Only the node we addressed can be missing our key, and only a text DM waits for it.
-    if (!orig || getFrom(nak) != orig->packet->to ||
-        !IS_ONE_OF(orig->packet->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP,
-                   meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP))
-        return false;
-
-    // One retry: an answer bearing the retry's own id is the addressee's verdict on that retry, and is final.
-    if (orig->retriedAfterNodeInfo)
-        return false;
-    // One extra attempt needs one to be left, and our NodeInfo to carry the key the addressee would decrypt it with.
-    if (orig->numRetransmissions == 0 || !nodeInfoModule || owner.public_key.size != 32)
+    if (!orig)
         return false;
     // The addressee files the id it refused as handled: sent again under that id, the retry would be answered as a
     // duplicate, without being delivered. It goes out under a fresh id instead, and answers bearing that id are
@@ -374,26 +369,42 @@ PendingPacket *ReliableRouter::findPendingByOriginalId(NodeNum from, PacketId id
     return nullptr;
 }
 
-void ReliableRouter::noteRetryAnswer(NodeNum from, PacketId retryId)
+bool ReliableRouter::canRetryAfterNodeInfo(const meshtastic_MeshPacket *answer) const
 {
-    const PendingPacket *retried = findPendingPacket(from, retryId);
-    if (retried && retried->retryOriginalId)
-        lastRetryAnswer = {from, retryId, retried->retryOriginalId};
+    const auto send = pending.find(GlobalPacketId(answer->to, answer->decoded.request_id));
+    const PendingPacket *orig = send == pending.end() ? nullptr : &send->second;
+    // Only the node we addressed can be missing our key, and only a text DM waits for it.
+    // One retry: an answer bearing the retry's own id is the addressee's verdict on that retry, and is final.
+    // One extra attempt needs one to be left, and our NodeInfo to carry the key the addressee would decrypt it with.
+    return orig && getFrom(answer) == orig->packet->to && !orig->retriedAfterNodeInfo &&
+           IS_ONE_OF(orig->packet->decoded.portnum, meshtastic_PortNum_TEXT_MESSAGE_APP,
+                     meshtastic_PortNum_TEXT_MESSAGE_COMPRESSED_APP) &&
+           orig->numRetransmissions > 0 && nodeInfoModule && owner.public_key.size == 32;
 }
 
-bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p)
+bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtastic_Routing *c)
 {
     // Modules also see encrypted frames, which carry no request id.
     if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return false;
+    // An answer this router minted for its client - MAX_RETRANSMIT once a send's attempts are used up - is that send's
+    // last word, not news of it. It is dispatched while the send's record may still stand.
+    if (isFromUs(p) && p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL)
         return false;
     const PacketId answerFor = p->decoded.request_id;
     // A repeat of the refusal that armed a retry, bearing the id the send first went out under, would fail the send at
     // the phone while the retry is still out: not the phone's to see.
     if (answerFor && findPendingByOriginalId(p->to, answerFor))
         return true;
-    // The retry's answer settles the send: the phone gets it for the id it gave that send.
-    if (answerFor && lastRetryAnswer.from == p->to && lastRetryAnswer.retryId == answerFor)
-        p->decoded.request_id = lastRetryAnswer.originalId;
+    // The addressee answers every copy of the retry it hears, and only the first of those settles the send. The rest
+    // are that send's answer all the same, and reach the phone for the id the client used. A refusal of the first
+    // attempt that arrives only then would fail at the phone a send that is done: stale news, kept from it.
+    const SettledRetry *settled = answerFor ? findSettledRetry(p->to, answerFor) : nullptr;
+    if (settled) {
+        if (answerFor != settled->retryId)
+            return c && c->error_reason != meshtastic_Routing_Error_NONE;
+        p->decoded.request_id = settled->originalId;
+    }
     return false;
 }
 

@@ -134,6 +134,16 @@ class NextHopRouter : public FloodingRouter
      */
     std::map<GlobalPacketId, PendingPacket> pending; // std::map keeps the libstdc++ hashtable out of small images
 
+    /** A retried send once its pending record is gone: the addressee may still answer under either of its ids. */
+    struct SettledRetry {
+        NodeNum from = 0;        // the client the send was filed under
+        PacketId originalId = 0; // the id the client gave it, which its phone waits for
+        PacketId retryId = 0;    // the id the addressee answers
+    };
+    static constexpr uint8_t SETTLED_RETRIES = 4;
+    SettledRetry settledRetries[SETTLED_RETRIES] = {};
+    uint8_t settledRetryNext = 0; // the slot the next one takes, the oldest first
+
     /**
      * Per-destination route health (M3). Bounded array, reuse-oldest eviction. RAM-only.
      */
@@ -194,6 +204,8 @@ class NextHopRouter : public FloodingRouter
      */
     bool stopRetransmission(NodeNum from, PacketId id);
     bool stopRetransmission(GlobalPacketId p);
+    /** The retried send, settled, that an answer to this id is about, or none. */
+    const SettledRetry *findSettledRetry(NodeNum from, PacketId id) const;
 
     /**
      * Do any retransmissions that are scheduled (FIXME - for the time being called from loop)

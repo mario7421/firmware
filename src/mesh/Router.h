@@ -252,11 +252,13 @@ class Router : protected concurrency::OSThread, protected PacketHistory
     /** Answer a want_ack packet we hold no key for with PKI_UNKNOWN_PUBKEY, so its sender sends its NodeInfo. */
     void nakUnknownPublicKey(const meshtastic_MeshPacket *p);
 
-    /** True for a routing answer that sniffReceived() consumed to keep our send alive instead of settling it, so that
-     * RoutingModule keeps it from the phone. */
-    virtual bool tookRoutingAnswer(meshtastic_MeshPacket *p) // may re-address the answer to the id the client used
+    /** True for a routing answer that is not the phone's to see - one sniffReceived() consumed to keep our send alive
+     * instead of settling it, or stale news of a send already settled - so that RoutingModule keeps it from the phone. */
+    virtual bool tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtastic_Routing *c) // may re-address the answer to
+                                                                                          // the id the client used
     {
         (void)p;
+        (void)c;
         return false;
     }
 

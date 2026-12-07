@@ -36,7 +36,7 @@ bool RoutingModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mesh
     // to that retry reaches it for the id the client used. The frame is the router's own, mutable copy - callModules()
     // has one caller, and it passes a non-const packet - which FloodingRouter::shouldFilterReceived() also relies on.
     if ((isBroadcast(mp.to) || isToUs(&mp)) && (mp.from != 0) &&
-        !router->tookRoutingAnswer(const_cast<meshtastic_MeshPacket *>(&mp))) {
+        !router->tookRoutingAnswer(const_cast<meshtastic_MeshPacket *>(&mp), r)) {
         printPacket("Delivering rx packet", &mp);
         service->handleFromRadio(&mp);
     }
