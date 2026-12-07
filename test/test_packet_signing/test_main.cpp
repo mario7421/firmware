@@ -3020,6 +3020,45 @@ void test_C43_retry_waits_for_its_own_nodeinfo_among_others(void)
     TEST_ASSERT_EQUAL_HEX32(retryA, pipelineRadio->lastSent.id);
 }
 
+// C44: the NodeInfos kept for the hold are the ones still waiting, not simply the last few sent. Further sends for
+// another peer, each replacing the one before it, must not push the first peer's waiting NodeInfo out of the record.
+void test_C44_many_sends_for_another_peer_do_not_hide_a_waiting_nodeinfo(void)
+{
+    useNodeInfoModule();
+    owner.public_key.size = 32;
+    Time::setTestMillis(1000000);
+    meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    dm.want_ack = true;
+    dm.id = 0xC4400026;
+    pipelineRouter->addPending(dm, Time::getMillis() + 3600000UL);
+    pipelineRadio->holdSent = true; // from here on, what the radio takes stays waiting
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC4400027, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+    const PacketId retryA = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryA, "fixture: the refusal arms the retry");
+    // A routine NodeInfo to the same peer replaces the one the refusal queued, at its routine priority.
+    TEST_ASSERT_TRUE(nodeInfoModule->sendOurNodeInfo(REMOTE_NODE, false, 0, true));
+    const PacketId nodeInfoA = pipelineRadio->lastSent.id;
+    // Eight NodeInfos for a second peer, each replacing the one before it: more sends than the module keeps track of.
+    for (int i = 0; i < 8; i++)
+        TEST_ASSERT_TRUE(nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(REMOTE_NODE + 1, 0));
+    // The first peer's retry falls due. Its NodeInfo is still waiting, so it waits too.
+    const uint32_t before = pipelineRadio->sendCalls;
+    for (int i = 0; i < 3; i++) {
+        const uint32_t next = pipelineRouter->pendingNextTx(LOCAL_NODE, retryA);
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, next, "the retry stays pending");
+        Time::setTestMillis(next);
+        pipelineRouter->runOnce();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(before, pipelineRadio->sendCalls, "the retry does not go out ahead of its NodeInfo");
+    }
+    // That NodeInfo has gone out: the retry follows.
+    pipelineRadio->releaseQueued(nodeInfoA);
+    Time::setTestMillis(pipelineRouter->pendingNextTx(LOCAL_NODE, retryA));
+    pipelineRouter->runOnce();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(before + 1, pipelineRadio->sendCalls,
+                                     "the retry goes out once its own NodeInfo is on the air");
+    TEST_ASSERT_EQUAL_HEX32(retryA, pipelineRadio->lastSent.id);
+}
+
 // C25: the C23 answer reaches the sender as a PKI_UNKNOWN_PUBKEY NAK, and sniffReceived() answered it by sending
 // our NodeInfo and then failing the send. That is the pairing, done at the expense of the packet that triggered it: the
 // first DM to any new peer was lost and had to be sent again. retryAfterNodeInfo() in src/mesh/ReliableRouter.cpp
@@ -3791,6 +3830,7 @@ void setup()
     RUN_TEST(test_C40_nodeinfo_queued_for_another_node_is_left_alone);
     RUN_TEST(test_C42_retry_waits_while_a_nodeinfo_for_its_addressee_is_still_queued);
     RUN_TEST(test_C43_retry_waits_for_its_own_nodeinfo_among_others);
+    RUN_TEST(test_C44_many_sends_for_another_peer_do_not_hide_a_waiting_nodeinfo);
     printf("\n=== Group N: NodeInfoModule authentication ===\n");
     RUN_TEST(test_N1_unsigned_nodeinfo_from_signer_dropped);
     RUN_TEST(test_N2_signed_nodeinfo_from_signer_not_dropped);

@@ -131,8 +131,19 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
             LOG_WARN("NodeInfo send rejected (err=%d)", res);
             return false;
         }
-        queuedNodeInfos[queuedNodeInfoNext] = {dest, sentId};
-        queuedNodeInfoNext = (queuedNodeInfoNext + 1) % QUEUED_NODEINFOS;
+        // Kept for isQueuedFor(): in a free slot, or in place of a NodeInfo that has left the transmit queue, so that
+        // sends for other nodes cannot push a waiting one out of the record. If every slot holds a waiting one, the
+        // oldest gives way.
+        uint8_t slot = queuedNodeInfoNext;
+        for (uint8_t i = 0; i < QUEUED_NODEINFOS; i++) {
+            if (!queuedNodeInfos[i].id || !router->findInTxQueue(nodeDB->getNodeNum(), queuedNodeInfos[i].id)) {
+                slot = i;
+                break;
+            }
+        }
+        queuedNodeInfos[slot] = {dest, sentId};
+        if (slot == queuedNodeInfoNext)
+            queuedNodeInfoNext = (queuedNodeInfoNext + 1) % QUEUED_NODEINFOS;
         if (transmitHistory)
             transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
         // Our NodeInfo just went on the air, so the routine broadcast is due a full interval from now
