@@ -60,6 +60,8 @@ class ReliableRouter : public NextHopRouter
     bool ackProofPermitsAction(const meshtastic_MeshPacket *p, PacketId originalId, bool isAck);
     /** The pending send that first went out under this id, now that it is being retried under a fresh one. */
     PendingPacket *findPendingByOriginalId(NodeNum from, PacketId id);
+    /** Notes, for this frame alone, the id the client gave the retried send that an answer is about to settle. */
+    void noteSettlingRetry(NodeNum from, PacketId retryId);
 
     /** The pending text DM that a PKI_UNKNOWN_PUBKEY answer gets one more attempt after our NodeInfo, or none: the
      * answer must come from the node the DM was addressed to, the DM must not be retried yet, with an attempt to spare
@@ -76,4 +78,10 @@ class ReliableRouter : public NextHopRouter
         meshtastic_MeshPacket_AckProofStatus status = meshtastic_MeshPacket_AckProofStatus_ACK_PROOF_ABSENT;
     };
     AckProofVerdict lastAckProof;
+    /** The id the client gave the retried send whose answer this frame settles, even when no record of it can be kept. */
+    struct SettlingRetry {
+        NodeNum from = 0;
+        PacketId retryId = 0;
+        PacketId originalId = 0;
+    } settlingRetry;
 };

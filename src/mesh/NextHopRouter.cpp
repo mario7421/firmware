@@ -448,20 +448,15 @@ bool NextHopRouter::stopRetransmission(GlobalPacketId key)
 
 void NextHopRouter::rememberSettledRetry(NodeNum from, PacketId originalId, PacketId retryId)
 {
-    // Inside its lifetime an entry is only pushed out by SETTLED_RETRIES retried sends that settle, and the oldest
-    // goes first.
-    const uint32_t now = Time::getMillis();
-    uint8_t slot = 0;
-    for (uint8_t i = 0; i < SETTLED_RETRIES; i++) {
-        if (!settledRetries[i].retryId ||
-            !Throttle::isWithinTimespanMs(settledRetries[i].settledAtMs, SETTLED_RETRY_LIFETIME_MS)) {
-            slot = i; // free, or expired
-            break;
+    // A filed record lives its whole lifetime, whatever else settles: a burst of retries must not push one out
+    // before a delayed refusal of its first id has had its time.
+    for (SettledRetry &send : settledRetries) {
+        if (!send.retryId || !Throttle::isWithinTimespanMs(send.settledAtMs, SETTLED_RETRY_LIFETIME_MS)) {
+            send = {from, originalId, retryId, Time::getMillis()};
+            return;
         }
-        if (now - settledRetries[i].settledAtMs > now - settledRetries[slot].settledAtMs)
-            slot = i; // older than the oldest so far
     }
-    settledRetries[slot] = {from, originalId, retryId, now};
+    LOG_DEBUG("Settled retries all live, 0x%08x not remembered", originalId);
 }
 
 const NextHopRouter::SettledRetry *NextHopRouter::findSettledRetry(NodeNum from, PacketId id) const

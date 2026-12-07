@@ -146,6 +146,8 @@ class NextHopRouter : public FloodingRouter
     // that old expires, so that its ids cannot shadow later ones.
     static constexpr uint32_t SETTLED_RETRY_LIFETIME_MS = 10 * 60 * 1000;
     static constexpr uint8_t SETTLED_RETRIES = 8;
+    // Nothing pushes a live record out. While every slot holds one, the next settled retry is not filed, and does
+    // without the hold-back and the answer mapping, as before such sends were remembered at all.
     SettledRetry settledRetries[SETTLED_RETRIES] = {};
 
     /**
@@ -210,7 +212,7 @@ class NextHopRouter : public FloodingRouter
     bool stopRetransmission(GlobalPacketId p);
     /** The retried send, settled, that an answer to this id is about, or none. */
     const SettledRetry *findSettledRetry(NodeNum from, PacketId id) const;
-    /** Files a retried send as settled: a free slot, then an expired entry, then the oldest. */
+    /** Files a retried send as settled: in a free slot, else in place of an expired record, else not at all. */
     void rememberSettledRetry(NodeNum from, PacketId originalId, PacketId retryId);
 
     /**

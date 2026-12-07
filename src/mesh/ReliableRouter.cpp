@@ -127,6 +127,7 @@ bool ReliableRouter::shouldFilterReceived(const meshtastic_MeshPacket *p)
 void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtastic_Routing *c)
 {
     lastAckProof = {};
+    settlingRetry = {};
     if (isToUs(p)) { // ignore ack/nak/want_ack packets that are not address to us (we only handle 0 hop reliability)
         if (!MeshModule::currentReply) {
             if (p->want_ack) {
@@ -203,6 +204,7 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
               !isLoRaTransport(p->transport_mechanism))) {
             if (ackId) {
                 LOG_DEBUG("Received a ACK for 0x%08x, stopping retransmissions", ackId);
+                noteSettlingRetry(p->to, ackId);
                 stopRetransmission(p->to, ackId);
                 // M3: an end-to-end ACK proves the directed route to the ACK's sender currently works,
                 // so clear its failure count and refresh freshness (keeps a good route pinned).
@@ -214,6 +216,7 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                                           retryAfterNodeInfo(p, nakId);
                 if (!keepsPending) {
                     LOG_DEBUG("Received a NAK for 0x%08x, stopping retransmissions", nakId);
+                    noteSettlingRetry(p->to, nakId);
                     stopRetransmission(p->to, nakId);
                 }
             }
@@ -360,6 +363,13 @@ bool ReliableRouter::retryAfterNodeInfo(const meshtastic_MeshPacket *nak, Packet
     return true;
 }
 
+void ReliableRouter::noteSettlingRetry(NodeNum from, PacketId retryId)
+{
+    const PendingPacket *retried = findPendingPacket(from, retryId);
+    if (retried && retried->retryOriginalId)
+        settlingRetry = {from, retryId, retried->retryOriginalId};
+}
+
 PendingPacket *ReliableRouter::findPendingByOriginalId(NodeNum from, PacketId id)
 {
     for (auto &entry : pending) {
@@ -406,6 +416,11 @@ bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtasti
     const PendingPacket *active = findPendingPacket(p->to, answerFor);
     if (active && active->retryOriginalId) {
         p->decoded.request_id = active->retryOriginalId;
+        return false;
+    }
+    // The answer that settles a retried send is reported for ours even when no record of it could be kept.
+    if (answerFor == settlingRetry.retryId && settlingRetry.from == p->to) {
+        p->decoded.request_id = settlingRetry.originalId;
         return false;
     }
     // The addressee answers every copy of the retry it hears, and only the first of those settles the send. The rest

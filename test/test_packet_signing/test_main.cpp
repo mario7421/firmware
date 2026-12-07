@@ -2726,14 +2726,17 @@ void test_C36_held_back_nodeinfo_leaves_the_waiting_one_alone(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, pipelineRadio->cancelCalls, "a replacement cancels what it replaces");
 }
 
-// C37: the settled record has a bound. An entry lives SETTLED_RETRY_LIFETIME_MS and no longer: a refusal that comes
-// later than that is not held back, and the ids no longer re-address an answer, so they cannot shadow later ones.
-// Inside that lifetime only SETTLED_RETRIES further retried sends that settle push an entry out, the oldest first.
-void test_C37_settled_retries_expire_and_the_oldest_is_evicted_first(void)
+// C37: the settled record has a bound, in both directions. A filed record lives SETTLED_RETRY_LIFETIME_MS and no
+// longer: a refusal that comes later is not held back, and the ids no longer re-address an answer, so they cannot
+// shadow later ones. And nothing pushes a live record out: with SETTLED_RETRIES of them live, the next settled retry
+// is not filed. Its settling answer is still reported for ours; a later refusal of its first id may then reach the
+// phone, as before such sends were remembered at all.
+void test_C37_settled_retries_live_their_whole_lifetime_and_are_never_pushed_out(void)
 {
     useNodeInfoModule();
     owner.public_key.size = 32;
-    Time::setTestMillis(1000000);
+    const uint32_t t0 = 1000000;
+    Time::setTestMillis(t0);
     // Nine retried sends settle one after the other: each refused once, then answered.
     meshtastic_MeshPacket dm = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
     dm.want_ack = true;
@@ -2745,32 +2748,54 @@ void test_C37_settled_retries_expire_and_the_oldest_is_evicted_first(void)
         retryIds[i] = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
         TEST_ASSERT_NOT_EQUAL_MESSAGE(0, retryIds[i], "fixture: the refusal arms the retry");
         runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700300 + i, retryIds[i], meshtastic_Routing_Error_NONE));
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "fixture: the send settled");
+        std::vector<PacketId> settled = routingAnswersForPhone();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, settled.size(), "fixture: the send settled");
+        TEST_ASSERT_EQUAL_HEX32_MESSAGE(dm.id, settled[0], "and its settling answer is reported for the client's id");
     }
     // A late refusal of the first attempt of each of the nine sends.
-    for (int i = 0; i < 9; i++) {
-        Time::setTestMillis(1001000 + i);
+    Time::setTestMillis(t0 + 1000);
+    for (int i = 0; i < 9; i++)
         runPipelineIngress(
             makeRoutingAnswer(REMOTE_NODE, 0xC3700400 + i, 0xC3700100 + i, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
-    }
-    // The ninth send pushed out the oldest record, the first send's: its late refusal is stale news that the phone
-    // now hears. The other eight are still kept from it.
+    // The first eight were filed, and are kept from the phone whatever settled after them. The ninth found every slot
+    // live and was not filed: its late refusal is the phone's to see.
     std::vector<PacketId> seen = routingAnswersForPhone();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "only the evicted send's late refusal reaches the phone");
-    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700100, seen[0], "and that is the oldest send's");
-    // While the newest record lives, an answer under its retry id is still reported for ours...
-    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700500, retryIds[8], meshtastic_Routing_Error_NONE));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "only the send that was not filed lets its late refusal through");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700108, seen[0], "and that is the ninth");
+    // A later answer under a filed retry's id is reported for ours. Under the ninth's it comes as it arrived.
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700500, retryIds[7], meshtastic_Routing_Error_NONE));
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700501, retryIds[8], meshtastic_Routing_Error_NONE));
     seen = routingAnswersForPhone();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "a later answer to the newest retry is the phone's to see");
-    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700108, seen[0], "for the id the client used");
-    // ...and no longer once it has expired.
-    Time::setTestMillis(1001000 + pipelineRouter->settledLifetimeMs() + 5000);
-    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700600, retryIds[8], meshtastic_Routing_Error_NONE));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(2, seen.size(), "both answers are the phone's to see");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700107, seen[0], "a filed record still re-addresses its answer");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(retryIds[8], seen[1], "an unfiled one has nothing left to re-address it with");
+    // Records expire one at a time, with the clock. Three more sends settle half a lifetime apart, the first of them
+    // once the eight above have expired.
+    PacketId late[3];
+    uint32_t now = t0 + pipelineRouter->settledLifetimeMs() + 5000;
+    for (int k = 0; k < 3; k++) {
+        Time::setTestMillis(now);
+        dm.id = 0xC3700600 + k;
+        pipelineRouter->addPending(dm, now + 3600000UL);
+        runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700700 + k, dm.id, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
+        late[k] = pipelineRouter->pendingRetryId(LOCAL_NODE, dm.id);
+        TEST_ASSERT_NOT_EQUAL_MESSAGE(0, late[k], "fixture: the refusal arms the retry");
+        runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700710 + k, late[k], meshtastic_Routing_Error_NONE));
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "fixture: the send settled");
+        now += pipelineRouter->settledLifetimeMs() / 2;
+    }
+    // Of those three the first is a lifetime old by now, the other two are live.
+    for (int k = 0; k < 3; k++)
+        runPipelineIngress(
+            makeRoutingAnswer(REMOTE_NODE, 0xC3700720 + k, 0xC3700600 + k, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
     seen = routingAnswersForPhone();
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "an expired record still lets the answer through");
-    TEST_ASSERT_EQUAL_HEX32_MESSAGE(retryIds[8], seen[0], "under the id it came with");
-    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700700, 0xC3700108, meshtastic_Routing_Error_PKI_UNKNOWN_PUBKEY));
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, routingAnswersForPhone().size(), "and no longer holds back a refusal");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "only the expired record lets its late refusal through");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(0xC3700600, seen[0], "the one a lifetime old");
+    // An expired record no longer re-addresses an answer either.
+    runPipelineIngress(makeRoutingAnswer(REMOTE_NODE, 0xC3700730, late[0], meshtastic_Routing_Error_NONE));
+    seen = routingAnswersForPhone();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, seen.size(), "the answer still reaches the phone");
+    TEST_ASSERT_EQUAL_HEX32_MESSAGE(late[0], seen[0], "under the id it arrived with");
 }
 
 // C38: the NodeInfo a retry waits on travels no slower than the retry. The transmit queue is ordered by priority, and
@@ -3629,7 +3654,7 @@ void setup()
     RUN_TEST(test_C34_answers_to_a_settled_retry_are_still_its_own);
     RUN_TEST(test_C35_own_nak_under_the_retry_id_is_reported_for_the_clients_id);
     RUN_TEST(test_C36_held_back_nodeinfo_leaves_the_waiting_one_alone);
-    RUN_TEST(test_C37_settled_retries_expire_and_the_oldest_is_evicted_first);
+    RUN_TEST(test_C37_settled_retries_live_their_whole_lifetime_and_are_never_pushed_out);
     RUN_TEST(test_C38_nodeinfo_a_retry_waits_on_takes_the_retrys_priority);
     RUN_TEST(test_C39_implicit_ack_for_a_pending_retry_is_reported_for_the_clients_id);
     RUN_TEST(test_C40_nodeinfo_queued_for_another_node_is_left_alone);
