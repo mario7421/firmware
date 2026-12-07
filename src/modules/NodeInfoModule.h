@@ -10,6 +10,14 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
     /// The id of the last packet we sent, to allow us to cancel it if we make something fresher
     PacketId prevPacketId = 0;
     NodeNum prevPacketDest = NODENUM_BROADCAST; // where prevPacketId was going
+    /** The NodeInfos we queued most recently: to tell whether one for a node is still waiting to go out. */
+    struct QueuedNodeInfo {
+        NodeNum dest = NODENUM_BROADCAST;
+        PacketId id = 0;
+    };
+    static constexpr uint8_t QUEUED_NODEINFOS = 8;
+    QueuedNodeInfo queuedNodeInfos[QUEUED_NODEINFOS] = {};
+    uint8_t queuedNodeInfoNext = 0;
 
     uint32_t currentGeneration = 0;
 

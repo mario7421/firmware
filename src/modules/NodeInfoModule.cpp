@@ -121,6 +121,7 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
 
         prevPacketId = p->id;
         prevPacketDest = dest;
+        const PacketId sentId = p->id;
 
         const ErrorCode res = service->sendToMesh(p);
         shorterTimeout = false;
@@ -130,6 +131,8 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
             LOG_WARN("NodeInfo send rejected (err=%d)", res);
             return false;
         }
+        queuedNodeInfos[queuedNodeInfoNext] = {dest, sentId};
+        queuedNodeInfoNext = (queuedNodeInfoNext + 1) % QUEUED_NODEINFOS;
         if (transmitHistory)
             transmitHistory->setLastSentToMesh(meshtastic_PortNum_NODEINFO_APP);
         // Our NodeInfo just went on the air, so the routine broadcast is due a full interval from now
@@ -221,7 +224,10 @@ bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t chann
 
 bool NodeInfoModule::isQueuedFor(NodeNum dest) const
 {
-    return prevPacketDest == dest && prevPacketId && router->findInTxQueue(nodeDB->getNodeNum(), prevPacketId);
+    for (const QueuedNodeInfo &sent : queuedNodeInfos)
+        if (sent.dest == dest && sent.id && router->findInTxQueue(nodeDB->getNodeNum(), sent.id))
+            return true;
+    return false;
 }
 
 void NodeInfoModule::pruneLastNodeInfoCache()
