@@ -87,9 +87,6 @@ bool NodeInfoModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
 
 bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t channel, bool _shorterTimeout)
 {
-    // cancel any not yet sent (now stale) position packets
-    if (prevPacketId) // if we wrap around to zero, we'll simply fail to cancel in that rare case (no big deal)
-        service->cancelSending(prevPacketId);
     shorterTimeout = _shorterTimeout;
     deferHistoryStamp = true;
     DEBUG_HEAP_BEFORE;
@@ -98,6 +95,10 @@ bool NodeInfoModule::sendOurNodeInfo(NodeNum dest, bool wantReplies, uint8_t cha
     deferHistoryStamp = false;
 
     if (p) { // Check whether we didn't ignore it
+        // cancel any not yet sent (now stale) NodeInfo packets. Only once this one is ready: a send that the throttle
+        // holds back must not take the one still waiting with it.
+        if (prevPacketId) // if we wrap around to zero, we'll simply fail to cancel in that rare case (no big deal)
+            service->cancelSending(prevPacketId);
         p->to = dest;
         bool requestWantResponse = (config.device.role != meshtastic_Config_DeviceConfig_Role_TRACKER &&
                                     config.device.role != meshtastic_Config_DeviceConfig_Role_SENSOR) &&

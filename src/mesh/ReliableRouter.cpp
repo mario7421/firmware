@@ -387,22 +387,24 @@ bool ReliableRouter::tookRoutingAnswer(meshtastic_MeshPacket *p, const meshtasti
     // Modules also see encrypted frames, which carry no request id.
     if (p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
         return false;
-    // An answer this router minted for its client - MAX_RETRANSMIT once a send's attempts are used up - is that send's
-    // last word, not news of it. It is dispatched while the send's record may still stand.
-    if (isFromUs(p) && p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL)
-        return false;
     const PacketId answerFor = p->decoded.request_id;
+    if (!answerFor)
+        return false;
+    // An answer this router minted for its client - MAX_RETRANSMIT once a send's attempts are used up, or the failure
+    // of a send that could not be encoded - is that send's verdict, not news of it, and is dispatched while the send's
+    // record may still stand. It is never held back. Coming under the retry's id, it is still reported for ours.
+    const bool own = isFromUs(p) && p->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_INTERNAL;
     // A repeat of the refusal that armed a retry, bearing the id the send first went out under, would fail the send at
     // the phone while the retry is still out: not the phone's to see.
-    if (answerFor && findPendingByOriginalId(p->to, answerFor))
+    if (!own && findPendingByOriginalId(p->to, answerFor))
         return true;
     // The addressee answers every copy of the retry it hears, and only the first of those settles the send. The rest
     // are that send's answer all the same, and reach the phone for the id the client used. A refusal of the first
     // attempt that arrives only then would fail at the phone a send that is done: stale news, kept from it.
-    const SettledRetry *settled = answerFor ? findSettledRetry(p->to, answerFor) : nullptr;
+    const SettledRetry *settled = findSettledRetry(p->to, answerFor);
     if (settled) {
         if (answerFor != settled->retryId)
-            return c && c->error_reason != meshtastic_Routing_Error_NONE;
+            return !own && c && c->error_reason != meshtastic_Routing_Error_NONE;
         p->decoded.request_id = settled->originalId;
     }
     return false;
