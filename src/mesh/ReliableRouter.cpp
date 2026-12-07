@@ -175,8 +175,10 @@ void ReliableRouter::sniffReceived(const meshtastic_MeshPacket *p, const meshtas
                 // now. Any other such answer - one for a send we no longer hold, a repeat of one that already armed the
                 // retry, the one for the retry itself - gets the routine NodeInfo, so that answers cannot each force one
                 // out whatever our interval says.
-                // It goes at the retry's priority, ahead of it in the transmit queue.
+                // It goes at the priority the transmit queue will give the retry, so that it is ahead of the retry there.
                 PendingPacket *refused = refusedSend(p);
+                if (refused)
+                    fixPriority(refused->packet); // what the queue does to the retry when its turn comes
                 nodeInfoSent =
                     refused ? nodeInfoModule->sendOurNodeInfoToPeerWithoutKey(p->from, p->channel, refused->packet->priority)
                             : nodeInfoModule->sendOurNodeInfo(p->from, false, p->channel, true);
@@ -357,6 +359,7 @@ bool ReliableRouter::retryAfterNodeInfo(const meshtastic_MeshPacket *nak, Packet
         return false;
     orig->retriedAfterNodeInfo = true;
     orig->retryOriginalId = id;
+    orig->retriedAtMs = Time::getMillis();
     orig->packet->id = retryId;
     setNextTx(orig);
     LOG_INFO("Retry 0x%08x to 0x%08x after our NodeInfo, as 0x%08x", id, orig->packet->to, retryId);
@@ -368,6 +371,11 @@ void ReliableRouter::noteSettlingRetry(NodeNum from, PacketId retryId)
     const PendingPacket *retried = findPendingPacket(from, retryId);
     if (retried && retried->retryOriginalId)
         settlingRetry = {from, retryId, retried->retryOriginalId};
+}
+
+bool ReliableRouter::retryHeld(const PendingPacket &send)
+{
+    return nodeInfoModule && nodeInfoModule->isQueuedFor(send.packet->to);
 }
 
 PendingPacket *ReliableRouter::findPendingByOriginalId(NodeNum from, PacketId id)

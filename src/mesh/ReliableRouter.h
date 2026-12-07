@@ -67,6 +67,8 @@ class ReliableRouter : public NextHopRouter
      * answer must come from the node the DM was addressed to, the DM must not be retried yet, with an attempt to spare
      * and a key of ours to send. */
     PendingPacket *refusedSend(const meshtastic_MeshPacket *answer);
+    /** A retry after our NodeInfo waits while a NodeInfo for its addressee is still waiting to go out. */
+    virtual bool retryHeld(const PendingPacket &send) override;
     /** Arms that attempt for the send the answer refuses. True when the answer was consumed to that end, false when it
      * settles the send as any other NAK would. */
     bool retryAfterNodeInfo(const meshtastic_MeshPacket *nak, PacketId id);

@@ -219,6 +219,11 @@ bool NodeInfoModule::sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t chann
     return sent;
 }
 
+bool NodeInfoModule::isQueuedFor(NodeNum dest) const
+{
+    return prevPacketDest == dest && prevPacketId && router->findInTxQueue(nodeDB->getNodeNum(), prevPacketId);
+}
+
 void NodeInfoModule::pruneLastNodeInfoCache()
 {
     if (!nodeDB || !nodeDB->meshNodes)

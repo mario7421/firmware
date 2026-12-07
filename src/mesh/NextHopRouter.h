@@ -49,6 +49,8 @@ struct PendingPacket {
     bool retriedAfterNodeInfo = false;
     /** The id this send first went out under - the one the client is waiting for - once retriedAfterNodeInfo is set. */
     PacketId retryOriginalId = 0;
+    /** When the retry after our NodeInfo was armed. It waits for that NodeInfo to go out, for a while only. */
+    uint32_t retriedAtMs = 0;
 
     PendingPacket() {}
     explicit PendingPacket(meshtastic_MeshPacket *p, uint8_t numRetransmissions);
@@ -221,6 +223,16 @@ class NextHopRouter : public FloodingRouter
      * @return the number of msecs until our next retransmission or MAXINT if none scheduled
      */
     int32_t doRetransmissions();
+    /** Whether a retried send must keep waiting before its next attempt: the NodeInfo it counts on has not gone out. */
+    virtual bool retryHeld(const PendingPacket &send)
+    {
+        (void)send;
+        return false;
+    }
+    // A retry after our NodeInfo waits while that NodeInfo is still waiting to go out: this long at most, looked at
+    // again this often.
+    static constexpr uint32_t RETRY_NODEINFO_HOLD_MS = 60 * 1000;
+    static constexpr uint32_t RETRY_NODEINFO_RECHECK_MS = 2000;
 
     void setNextTx(PendingPacket *pending);
 

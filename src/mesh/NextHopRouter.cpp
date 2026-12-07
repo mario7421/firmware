@@ -509,6 +509,12 @@ int32_t NextHopRouter::doRetransmissions()
                 // Previous attempt is still waiting in the radio TX queue; defer retry timer
                 // without enqueuing a duplicate copy, burning a retry attempt, or penalizing route health.
                 setNextTx(&p);
+            } else if (p.retriedAfterNodeInfo && Throttle::isWithinTimespanMs(p.retriedAtMs, RETRY_NODEINFO_HOLD_MS) &&
+                       retryHeld(p)) {
+                // Our NodeInfo, which this retry counts on, has not gone out yet. Wait for it without spending an
+                // attempt, and look again shortly.
+                p.nextTxMsec = now + RETRY_NODEINFO_RECHECK_MS;
+                setReceivedMessage();
             } else if (p.numRetransmissions == 0) {
                 if (isFromUs(p.packet)) {
                     LOG_DEBUG("Reliable send failed, return nak fr=0x%08x,to=0x%08x,id=0x%08x", p.packet->from, p.packet->to,

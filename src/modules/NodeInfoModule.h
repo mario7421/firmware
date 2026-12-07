@@ -24,9 +24,12 @@ class NodeInfoModule : public ProtobufModule<meshtastic_User>, private concurren
      */
     bool sendOurNodeInfo(NodeNum dest = NODENUM_BROADCAST, bool wantReplies = false, uint8_t channel = 0,
                          bool _shorterTimeout = false);
+    /** Whether our last NodeInfo is for this node and still waiting to go out. */
+    bool isQueuedFor(NodeNum dest) const;
     /**
      * Our NodeInfo to one peer that just reported holding no key of ours. Unlike the routine send it is not held
-     * back because we announced ourselves a moment ago, which that peer evidently missed.
+     * back because we announced ourselves a moment ago, which that peer evidently missed. It travels at least at the
+     * given priority: that of the send whose retry waits on it.
      */
     bool sendOurNodeInfoToPeerWithoutKey(NodeNum dest, uint8_t channel,
                                          meshtastic_MeshPacket_Priority priority = meshtastic_MeshPacket_Priority_UNSET);
